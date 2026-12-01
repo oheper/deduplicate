@@ -9,6 +9,7 @@ Schlanke Web-UI (Flask) für die Deduplizierung.
 import os
 import shutil
 import base64
+import threading
 from typing import List, Set
 import logging
 
@@ -31,6 +32,13 @@ logging.basicConfig(
 
 # Zustand im Speicher (Single-User)
 current_result: AnalysisResult | None = None
+batch_base_dir: str | None = None
+batch_dirs: List[str] = []
+batch_prepared: dict[str, AnalysisResult] = {}
+batch_order: List[str] = []
+batch_lock = threading.Lock()
+batch_thread: threading.Thread | None = None
+current_batch_index: int = -1
 
 BASE_TEMPLATE = """
 <!DOCTYPE html>
@@ -68,6 +76,16 @@ BASE_TEMPLATE = """
     .slider-row input[type=range]{ width:220px; }
     .card .controls a { font-size:12px; }
     .small-btn { padding:6px 8px; font-size:12px; }
+    /* Overlay */
+    .overlay { position:fixed; inset:0; background:rgba(0,0,0,0.7); display:flex; align-items:center; justify-content:center; padding:20px; z-index:999; }
+    .overlay.hidden { display:none; }
+    .overlay-inner { background:#0b1624; color:white; border-radius:12px; padding:12px; max-width:90vw; max-height:90vh; box-shadow:0 12px 30px rgba(0,0,0,0.4); display:flex; flex-direction:column; gap:10px; }
+    .overlay-bar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:13px; }
+    .overlay-img-wrap { display:flex; justify-content:center; align-items:center; background:#0b1624; }
+    .overlay-img { max-width:88vw; max-height:78vh; border-radius:10px; box-shadow:0 6px 16px rgba(0,0,0,0.35); }
+    .badge { padding:4px 8px; border-radius:999px; background:#198754; color:white; font-size:12px; }
+    .badge.trash { background:#dc3545; }
+    .hint { color:#bcd; font-size:12px; }
   </style>
 </head>
 <body>
@@ -79,6 +97,30 @@ BASE_TEMPLATE = """
       </label>
       <button type="submit">Analyse starten</button>
     </form>
+    <form class="inline" method="post" action="{{ url_for('batch') }}">
+      <label>Batch-Basis:
+        <input type="text" name="batch_directory" value="{{ batch_info.base_dir or '' }}" placeholder="/pfad/mit/unterordnern">
+      </label>
+      <button type="submit" class="secondary">Batch starten</button>
+      {% if batch_info.total %}
+        <span class="pill">{{ batch_info.prepared }}/{{ batch_info.total }} vorbereitet</span>
+        <span class="pill">Wartend: {{ batch_info.remaining }}</span>
+      {% endif %}
+    </form>
+    {% if batch_info.prepared %}
+      <div class="controls">
+        <form class="inline" method="post" action="{{ url_for('prev_dir') }}">
+          <button type="submit" class="secondary small-btn">◀ Vorheriger Ordner</button>
+        </form>
+        <form class="inline" method="post" action="{{ url_for('next_dir') }}">
+          <button type="submit" class="secondary small-btn">Nächster Ordner ▶</button>
+        </form>
+        <span class="pill">Aktuell {{ batch_info.current_pos }}/{{ batch_info.prepared }}</span>
+        {% if batch_info.remaining %}
+          <span class="pill">{{ batch_info.remaining }} Ordner werden noch vorbereitet …</span>
+        {% endif %}
+      </div>
+    {% endif %}
     {% if result %}
       <div class="controls">
         <button type="button" class="secondary" onclick="selectAll(true)">Alle behalten</button>
@@ -107,7 +149,7 @@ BASE_TEMPLATE = """
           </select>
         </div>
         {% for group in result.groups %}
-          <div class="group-block">
+          <div class="group-block" data-group="{{ group.key }}">
             <div class="group-title">{{ group.key }} &ndash; {{ group.images|length }} Bild(er)</div>
             {% set scores = group.images|map(attribute='info.score')|list %}
             {% set min_score = scores|min %}
@@ -124,11 +166,12 @@ BASE_TEMPLATE = """
                 <h4>Behalten</h4>
                 <div class="grid">
                 {% for img in group.images %}
-              <div class="card" data-score="{{ "%.1f"|format(img.info.score) }}" data-path="{{ img.info.path }}"
+              <div class="card" data-group="{{ group.key }}" data-score="{{ "%.1f"|format(img.info.score) }}" data-path="{{ img.info.path }}"
                    data-pixels="{{ img.info.width * img.info.height }}" data-size="{{ img.info.size_bytes }}"
-                   data-hash="{{ img.info.file_hash }}">
+                   data-hash="{{ img.info.file_hash }}" data-full="{{ url_for('serve_file') }}?p={{ img.info.path|b64p }}"
+                   data-name="{{ img.info.filename }}">
                     <img loading="lazy" class="thumb {% if img.is_best %}best{% elif img.is_broken %}bad{% endif %}"
-                         src="{{ url_for('serve_file') }}?p={{ img.thumb_path|b64p }}">
+                         src="{{ url_for('serve_file') }}?p={{ img.thumb_path|b64p }}" onclick="openOverlay(this.closest('.card'))">
                     <label class="cb"><input type="checkbox" name="keep" value="{{ img.info.path|b64p }}" {% if img.is_best and not img.is_broken %}checked{% endif %}> Behalten</label>
                     <div class="meta">
                       {{ img.info.filename }}<br>
@@ -158,9 +201,27 @@ BASE_TEMPLATE = """
         {% endfor %}
       </form>
     {% else %}
-      <p>Verzeichnis wählen und Analyse starten. Ergebnisse erscheinen hier.</p>
+      {% if batch_info.total %}
+        <p>Batch läuft für {{ batch_info.base_dir }}. Erste Ergebnisse erscheinen, sobald sie vorbereitet sind.</p>
+      {% else %}
+        <p>Verzeichnis wählen und Analyse starten. Ergebnisse erscheinen hier.</p>
+      {% endif %}
     {% endif %}
   </main>
+  <div id="overlay" class="overlay hidden">
+    <div class="overlay-inner">
+      <div class="overlay-bar">
+        <strong id="ov-title"></strong>
+        <span id="ov-meta"></span>
+        <span id="ov-keep" class="badge">Keep</span>
+        <span class="hint">Pfeil links/rechts: Bild · Pfeil hoch/runter: Zeitgruppe · Space: Keep/Trash · Klick außen: schließen</span>
+        <button type="button" class="secondary small-btn" onclick="closeOverlay()">Schließen</button>
+      </div>
+      <div class="overlay-img-wrap">
+        <img id="ov-img" class="overlay-img" src="" alt="">
+      </div>
+    </div>
+  </div>
   <script>
     function applySlider(groupKey) {
       const slider = document.querySelector(`.score-slider[data-group='${groupKey}']`);
@@ -260,10 +321,220 @@ BASE_TEMPLATE = """
         slider.addEventListener('input', () => applySlider(slider.dataset.group));
       });
     });
+
+    // Overlay-Viewer ---------------------------------------------------------
+    const overlayEl = document.getElementById('overlay');
+    const ovImg = document.getElementById('ov-img');
+    const ovTitle = document.getElementById('ov-title');
+    const ovMeta = document.getElementById('ov-meta');
+    const ovKeep = document.getElementById('ov-keep');
+
+    function getGroupCards(groupKey) {
+      const block = document.querySelector(`.group-block[data-group='${groupKey}']`);
+      if (!block) return [];
+      return Array.from(block.querySelectorAll('.card'));
+    }
+
+    function showCard(groupKey, index) {
+      const cards = getGroupCards(groupKey);
+      if (!cards.length) return false;
+      const targetIndex = Math.min(Math.max(index, 0), cards.length - 1);
+      const card = cards[targetIndex];
+      if (!card) return false;
+      overlayEl.dataset.group = groupKey;
+      overlayEl.dataset.index = targetIndex;
+      renderOverlay(card, targetIndex + 1, cards.length);
+      return true;
+    }
+
+    function renderOverlay(card, pos, total) {
+      const full = card.dataset.full || card.querySelector('.thumb')?.src;
+      ovImg.src = full || '';
+      const groupKey = card.dataset.group || '';
+      const name = card.dataset.name || card.dataset.path || '';
+      ovTitle.textContent = `${groupKey} – ${name}`;
+      ovMeta.textContent = `${pos}/${total}`;
+      const cb = card.querySelector("input[name=keep]");
+      const isKeep = cb && cb.checked;
+      ovKeep.textContent = isKeep ? 'Keep' : 'Trash';
+      ovKeep.classList.toggle('trash', !isKeep);
+    }
+
+    function openOverlay(card) {
+      if (!card) return;
+      const groupKey = card.dataset.group;
+      if (!groupKey) return;
+      const cards = getGroupCards(groupKey);
+      const index = cards.indexOf(card);
+      overlayEl.classList.remove('hidden');
+      overlayEl.dataset.group = groupKey;
+      overlayEl.dataset.index = index >= 0 ? index : 0;
+      renderOverlay(card, (index >= 0 ? index : 0) + 1, cards.length || 1);
+    }
+
+    function closeOverlay() {
+      overlayEl.classList.add('hidden');
+      ovImg.src = '';
+    }
+
+    overlayEl.addEventListener('click', (e) => {
+      if (e.target === overlayEl) {
+        closeOverlay();
+      }
+    });
+
+    function setKeepState(card, keep) {
+      const cb = card.querySelector("input[name=keep]");
+      if (cb) cb.checked = keep;
+      const block = card.closest('.split');
+      if (block) {
+        const keepGrid = block.querySelector('.keep-col .grid');
+        const trashGrid = block.querySelector('.trash-col .grid');
+        if (keep) {
+          keepGrid.appendChild(card);
+        } else {
+          trashGrid.appendChild(card);
+        }
+      }
+    }
+
+    function toggleKeep(card) {
+      const cb = card.querySelector("input[name=keep]");
+      const keep = !(cb && cb.checked);
+      setKeepState(card, keep);
+      const groupKey = card.dataset.group;
+      const cards = getGroupCards(groupKey);
+      const idx = cards.indexOf(card);
+      renderOverlay(card, idx + 1, cards.length || 1);
+    }
+
+    function currentOverlayCard() {
+      const groupKey = overlayEl.dataset.group;
+      const idx = parseInt(overlayEl.dataset.index || "0", 10);
+      const cards = getGroupCards(groupKey);
+      return cards[idx] || null;
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (overlayEl.classList.contains('hidden')) return;
+      const groupKey = overlayEl.dataset.group;
+      const idx = parseInt(overlayEl.dataset.index || "0", 10);
+      const cards = getGroupCards(groupKey);
+      if (!cards.length) return;
+      if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' '].includes(e.key)) {
+        e.preventDefault();
+      }
+      if (e.key === 'ArrowLeft') {
+        const prev = Math.max(idx - 1, 0);
+        showCard(groupKey, prev);
+      } else if (e.key === 'ArrowRight') {
+        const next = Math.min(idx + 1, cards.length - 1);
+        showCard(groupKey, next);
+      } else if (e.key === ' ') {
+        const card = cards[idx];
+        if (card) toggleKeep(card);
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const groups = Array.from(document.querySelectorAll('.group-block')).map(el => el.dataset.group);
+        const gIdx = groups.indexOf(groupKey);
+        if (gIdx >= 0) {
+          const nextGroup = e.key === 'ArrowDown' ? groups[gIdx + 1] : groups[gIdx - 1];
+          if (nextGroup) {
+            showCard(nextGroup, 0);
+          }
+        }
+      } else if (e.key === 'Escape') {
+        closeOverlay();
+      }
+    });
   </script>
 </body>
 </html>
 """
+
+
+def contains_jpegs(directory: str) -> bool:
+    try:
+        for name in os.listdir(directory):
+            if name.lower().endswith(".jpg") and os.path.isfile(os.path.join(directory, name)):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def list_candidate_dirs(base_dir: str) -> List[str]:
+    """
+    Liefert Basisordner + Unterordner (Tiefe 1), die JPGs enthalten.
+    """
+    base_dir = os.path.abspath(base_dir.rstrip("/"))
+    if not os.path.isdir(base_dir):
+        return []
+
+    candidates: List[str] = []
+    if contains_jpegs(base_dir):
+        candidates.append(base_dir)
+
+    try:
+        subdirs = [
+            os.path.join(base_dir, d)
+            for d in sorted(os.listdir(base_dir))
+            if os.path.isdir(os.path.join(base_dir, d))
+        ]
+    except Exception:
+        subdirs = []
+
+    for path in subdirs:
+        if contains_jpegs(path):
+            candidates.append(path)
+    return candidates
+
+
+def start_batch_scan(base_dir: str):
+    """
+    Startet einen Hintergrund-Thread, der alle Verzeichnisse bis Tiefe 1 analysiert.
+    Ergebnisse werden vorab in batch_prepared gelegt.
+    """
+    global batch_base_dir, batch_dirs, batch_prepared, batch_order, batch_thread, current_batch_index, current_result
+
+    dirs = list_candidate_dirs(base_dir)
+    # Reset vorherige Ergebnisse, damit ein neuer Batch-Lauf die Ansicht aktualisiert
+    with batch_lock:
+        batch_base_dir = base_dir
+        batch_dirs = dirs
+        batch_prepared = {}
+        batch_order = []
+        current_batch_index = -1
+        current_result = None
+
+    def worker(active_base: str, todo: List[str]):
+        global current_result, current_batch_index
+        for dir_path in todo:
+            with batch_lock:
+                if batch_base_dir != active_base:
+                    return
+                if dir_path in batch_prepared:
+                    continue
+            try:
+                res = analyze_directory(dir_path)
+            except Exception as exc:  # pragma: no cover - defensive logging
+                logging.error("Batch-Analyse fehlgeschlagen %s: %s", dir_path, exc)
+                continue
+            with batch_lock:
+                if batch_base_dir != active_base:
+                    return
+                batch_prepared[dir_path] = res
+                if dir_path not in batch_order:
+                    batch_order.append(dir_path)
+                if current_result is None:
+                    current_result = res
+                    current_batch_index = batch_order.index(dir_path)
+                elif current_result and current_result.directory == res.directory:
+                    current_batch_index = batch_order.index(dir_path)
+            logging.info("Batch vorbereitet: %s", dir_path)
+
+    batch_thread = threading.Thread(target=worker, args=(base_dir, dirs), daemon=True)
+    batch_thread.start()
+    return len(dirs)
 
 
 def flatten_images(result: AnalysisResult) -> List[UiImageResult]:
@@ -273,16 +544,44 @@ def flatten_images(result: AnalysisResult) -> List[UiImageResult]:
     return imgs
 
 
+def switch_to_index(target: int) -> bool:
+    """
+    Setzt current_result auf die vorbereitete Analyse an Position target.
+    """
+    global current_result, current_batch_index
+    with batch_lock:
+        if target < 0 or target >= len(batch_order):
+            return False
+        dir_path = batch_order[target]
+        res = batch_prepared.get(dir_path)
+        if not res:
+            return False
+        current_result = res
+        current_batch_index = target
+        return True
+
+
 @app.route("/")
 def index():
     global current_result
-    current_dir = current_result.directory if current_result else ""
+    current_dir = current_result.directory if current_result else (batch_base_dir or "")
+    with batch_lock:
+        remaining = max(len(batch_dirs) - len(batch_order), 0)
+        batch_info = {
+            "base_dir": batch_base_dir,
+            "total": len(batch_dirs),
+            "prepared": len(batch_order),
+            "remaining": remaining,
+            "current_pos": current_batch_index + 1 if current_batch_index >= 0 else 0,
+            "has_current": current_result is not None,
+        }
     return render_template_string(
         BASE_TEMPLATE,
         result=current_result,
         current_dir=current_dir,
         total_groups=len(current_result.groups) if current_result else 0,
         total_images=len(flatten_images(current_result)) if current_result else 0,
+        batch_info=batch_info,
     )
 
 
@@ -298,6 +597,48 @@ def analyze():
     current_result = analyze_directory(directory)
     flash(f"Analyse abgeschlossen: {len(current_result.groups)} Gruppen, {len(flatten_images(current_result))} Bilder.")
     return redirect(url_for("index"))
+
+
+@app.route("/batch", methods=["POST"])
+def batch():
+    base_dir = request.form.get("batch_directory", "").strip()
+    if not base_dir or not os.path.isdir(base_dir):
+        flash("Bitte gültiges Basis-Verzeichnis angeben.")
+        return redirect(url_for("index"))
+
+    count = start_batch_scan(base_dir)
+    if count == 0:
+        flash("Keine passenden JPGs in Basis oder Unterordnern gefunden.")
+    else:
+        flash(f"Batch gestartet für {base_dir}: {count} Ordner in Warteschlange.")
+    return redirect(url_for("index"))
+
+
+def _navigate(step: int):
+    with batch_lock:
+        total_ready = len(batch_order)
+        target = current_batch_index + step if current_batch_index >= 0 else 0
+        remaining = max(len(batch_dirs) - total_ready, 0)
+    if switch_to_index(target):
+        flash(f"Zeige {current_result.directory}")
+    else:
+        if total_ready == 0:
+            flash("Keine vorbereiteten Ergebnisse (Batch noch nicht fertig?).")
+        elif remaining > 0:
+            flash("Noch keine weiteren vorbereiteten Ordner verfügbar, bitte kurz warten.")
+        else:
+            flash("Keine weiteren Ordner in dieser Batch-Liste.")
+    return redirect(url_for("index"))
+
+
+@app.route("/next", methods=["POST"])
+def next_dir():
+    return _navigate(1)
+
+
+@app.route("/prev", methods=["POST"])
+def prev_dir():
+    return _navigate(-1)
 
 
 @app.route("/cleanup", methods=["POST"])
@@ -379,6 +720,9 @@ def cleanup():
 
     # optional: erneute Analyse zum Verifizieren
     current_result = analyze_directory(current_result.directory)
+    with batch_lock:
+        if current_result.directory in batch_prepared:
+            batch_prepared[current_result.directory] = current_result
     flash(f"Re-Analyse: {len(current_result.groups)} Gruppen, {len(flatten_images(current_result))} Bilder.")
     return redirect(url_for("index"))
 
@@ -398,7 +742,6 @@ def serve_file():
         return "not found", 404
     return send_file(path)
 
-
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", "5000"))
+    port = int(os.environ.get("PORT", "5000"))
     app.run(host="127.0.0.1", port=port, debug=False)
